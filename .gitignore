@@ -1,0 +1,41 @@
+# Model weights & checkpoints
+*.pth
+*.pt
+*.ckpt
+*.onnx
+
+# Medical imaging & dataset files
+*.npz
+*.npy
+*.mhd
+*.raw
+*.zraw
+*.nii
+*.nii.gz
+*.dcm
+*.zip
+*.tar.gz
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Jupyter / Notebooks
+.ipynb_checkpoints/
+
+# Environments & secrets
+venv/
+.venv/
+env/
+.env
+kaggle.json
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
