@@ -7,6 +7,7 @@ import os
 from typing import List, Tuple
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
 import numpy as np
 import torch
 from monai.networks.nets import SwinUNETR
@@ -113,6 +114,68 @@ def evaluate_thresholds(
     return vis_samples
 
 
+def plot_predictions_vivid(
+    vis_samples: List[Tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+    output_dir: str,
+    threshold: float = 0.5,
+) -> None:
+    """Seçili doğrulama yamalarında canlı renkli ve konturlu 3B tahmin karşılaştırması çizer."""
+    if not vis_samples:
+        return
+
+    cmap_gt = ListedColormap(["none", "#00FF66"])    # Parlak Yeşil (Gerçek Maske)
+    cmap_pred = ListedColormap(["none", "#FF2A2A"])  # Parlak Kırmızı (Model Tahmini)
+
+    fig, axes = plt.subplots(len(vis_samples), 4, figsize=(16, 4 * len(vis_samples)))
+    axes = np.atleast_2d(axes)
+
+    for i, (_, img, msk, prob) in enumerate(vis_samples):
+        z = int(np.argmax(msk.sum(axis=(1, 2))))
+        pred_bin = (prob > threshold).astype(np.uint8)
+
+        inter = (pred_bin & msk).sum()
+        dice = (2.0 * inter + 1e-5) / (pred_bin.sum() + msk.sum() + 1e-5)
+
+        axes[i, 0].imshow(img[z], cmap="gray")
+        axes[i, 0].set_title(f"BT Kesiti (Z={z})", fontsize=11, fontweight="bold")
+        axes[i, 0].axis("off")
+
+        axes[i, 1].imshow(img[z], cmap="gray")
+        axes[i, 1].imshow(msk[z], cmap=cmap_gt, vmin=0, vmax=1, alpha=0.45)
+        axes[i, 1].contour(msk[z], levels=[0.5], colors="#00FF66", linewidths=1.5)
+        axes[i, 1].set_title("Gerçek Maske (Ground Truth)", fontsize=11, fontweight="bold")
+        axes[i, 1].axis("off")
+
+        axes[i, 2].imshow(img[z], cmap="gray")
+        axes[i, 2].imshow(pred_bin[z], cmap=cmap_pred, vmin=0, vmax=1, alpha=0.45)
+        axes[i, 2].contour(pred_bin[z], levels=[0.5], colors="#FF2A2A", linewidths=1.5)
+        axes[i, 2].set_title(
+            f"Model Tahmini (Dice: {dice:.2f})", fontsize=11, fontweight="bold"
+        )
+        axes[i, 2].axis("off")
+
+        axes[i, 3].imshow(img[z], cmap="gray")
+        axes[i, 3].imshow(pred_bin[z], cmap=cmap_pred, vmin=0, vmax=1, alpha=0.35)
+        axes[i, 3].contour(msk[z], levels=[0.5], colors="#00FF66", linewidths=1.8)
+        axes[i, 3].contour(
+            pred_bin[z], levels=[0.5], colors="#FF2A2A", linewidths=1.2, linestyles="--"
+        )
+        axes[i, 3].set_title(
+            "Karşılaştırma (Yeşil: Gerçek / Kırmızı: Tahmin)",
+            fontsize=10,
+            fontweight="bold",
+        )
+        axes[i, 3].axis("off")
+
+    plt.tight_layout()
+    plt.savefig(
+        os.path.join(output_dir, "subset4_predictions_vivid.png"),
+        dpi=200,
+        bbox_inches="tight",
+    )
+    plt.close(fig)
+
+
 def load_model(ckpt_path: str, device: torch.device) -> SwinUNETR:
     """Eğitilmiş 3B SwinUNETR ağırlıklarını yükler."""
     model = SwinUNETR(
@@ -144,4 +207,5 @@ if __name__ == "__main__":
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_model(args.ckpt_path, device)
-    evaluate_thresholds(model, args.val_dir, device)
+    vis_samples = evaluate_thresholds(model, args.val_dir, device)
+    plot_predictions_vivid(vis_samples, args.output_dir, threshold=0.5)
