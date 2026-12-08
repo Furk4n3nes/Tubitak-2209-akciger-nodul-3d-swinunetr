@@ -9,6 +9,8 @@ from typing import List, Tuple
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 import numpy as np
+import seaborn as sns
+from scipy.ndimage import label
 import torch
 from monai.networks.nets import SwinUNETR
 from tqdm import tqdm
@@ -176,6 +178,159 @@ def plot_predictions_vivid(
     plt.close(fig)
 
 
+def compute_confusion_matrices(
+    model: SwinUNETR,
+    val_dir: str,
+    output_dir: str,
+    device: torch.device,
+    threshold: float = 0.70,
+    min_voxels: int = 15,
+) -> None:
+    """Subset4 üzerinde yama (tespit) ve voksel bazlı karmaşıklık matrislerini hesaplar ve çizer."""
+    val_files = sorted(glob.glob(os.path.join(val_dir, "*.npz")))
+    p_tp = p_fp = p_fn = p_tn = 0
+    v_tp = v_fp = v_fn = v_tn = 0
+
+    with torch.no_grad():
+        for fpath in tqdm(
+            val_files, desc=f"Karmaşıklık Matrisi Hesaplanıyor (Eşik={threshold})"
+        ):
+            data = np.load(fpath)
+            img = data["image"].astype(np.float32)
+            msk = (data["label"] > 0).astype(np.uint8)
+
+            inp = torch.from_numpy(img).unsqueeze(0).unsqueeze(0).to(device)
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                prob = torch.sigmoid(model(inp)).squeeze().cpu().numpy()
+
+            raw_pred = (prob > threshold).astype(np.uint8)
+
+            labeled_arr, num_comp = label(raw_pred)
+            pred = np.zeros_like(raw_pred)
+            for c in range(1, num_comp + 1):
+                if (labeled_arr == c).sum() >= min_voxels:
+                    pred[labeled_arr == c] = 1
+
+            if msk.sum() > 0:
+                if (pred & msk).sum() > 0:
+                    p_tp += 1
+                else:
+                    p_fn += 1
+            else:
+                if pred.sum() == 0:
+                    p_tn += 1
+                else:
+                    p_fp += 1
+
+            v_tp += int((pred & msk).sum())
+            v_fp += int((pred & (1 - msk)).sum())
+            v_fn += int(((1 - pred) & msk).sum())
+            v_tn += int(((1 - pred) & (1 - msk)).sum())
+
+    acc = (p_tp + p_tn) / (p_tp + p_tn + p_fp + p_fn + 1e-8)
+    prec = p_tp / (p_tp + p_fp + 1e-8)
+    rec = p_tp / (p_tp + p_fn + 1e-8)
+    spec = p_tn / (p_tn + p_fp + 1e-8)
+    f1 = 2 * prec * rec / (prec + rec + 1e-8)
+    v_dice = (2 * v_tp) / (2 * v_tp + v_fp + v_fn + 1e-8)
+
+    print("\n" + "=" * 55)
+    print(f"DOĞRULAMA SETİ (subset4) PERFORMANS ÖZETİ (Eşik: {threshold})")
+    print("=" * 55)
+    print(f"Doğruluk (Accuracy)        : %{acc * 100:.2f}")
+    print(f"Duyarlılık (Sensitivity)   : %{rec * 100:.2f}  ({p_tp}/{p_tp + p_fn} nodül)")
+    print(f"Özgüllük (Specificity)     : %{spec * 100:.2f}  ({p_tn}/{p_tn + p_fp} temiz yama)")
+    print(f"Kesinlik (Precision)       : %{prec * 100:.2f}")
+    print(f"F1-Skoru (Tespit Bazlı)    : %{f1 * 100:.2f}")
+    print(f"Global Voksel Dice Skoru   : {v_dice:.4f}")
+    print("=" * 55)
+
+    cm_patch = np.array([[p_tn, p_fp], [p_fn, p_tp]])
+    cm_patch_pct = cm_patch / cm_patch.sum(axis=1, keepdims=True) * 100
+
+    cm_voxel = np.array([[v_tn, v_fp], [v_fn, v_tp]], dtype=np.float64)
+    cm_voxel_pct = cm_voxel / cm_voxel.sum(axis=1, keepdims=True) * 100
+
+    labels_patch = np.array(
+        [
+            [
+                f"TN\n{p_tn}\n(%{cm_patch_pct[0, 0]:.1f})",
+                f"FP\n{p_fp}\n(%{cm_patch_pct[0, 1]:.1f})",
+            ],
+            [
+                f"FN\n{p_fn}\n(%{cm_patch_pct[1, 0]:.1f})",
+                f"TP\n{p_tp}\n(%{cm_patch_pct[1, 1]:.1f})",
+            ],
+        ]
+    )
+
+    labels_voxel = np.array(
+        [
+            [
+                f"TN\n{int(v_tn):,}\n(%{cm_voxel_pct[0, 0]:.2f})",
+                f"FP\n{int(v_fp):,}\n(%{cm_voxel_pct[0, 1]:.2f})",
+            ],
+            [
+                f"FN\n{int(v_fn):,}\n(%{cm_voxel_pct[1, 0]:.2f})",
+                f"TP\n{int(v_tp):,}\n(%{cm_voxel_pct[1, 1]:.2f})",
+            ],
+        ]
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
+    class_names = ["Negatif (Temiz)", "Pozitif (Nodül)"]
+
+    sns.heatmap(
+        cm_patch_pct,
+        annot=labels_patch,
+        fmt="",
+        cmap="Blues",
+        cbar=False,
+        xticklabels=class_names,
+        yticklabels=class_names,
+        annot_kws={"size": 12, "weight": "bold"},
+        linewidths=1.5,
+        linecolor="white",
+        ax=axes[0],
+    )
+    axes[0].set_title(
+        f"Yama / Tespit Bazlı Karmaşıklık Matrisi\n(N={len(val_files)} Yama | Eşik={threshold})",
+        fontsize=13,
+        fontweight="bold",
+        pad=12,
+    )
+    axes[0].set_xlabel("Model Tahmini", fontsize=11, fontweight="bold")
+    axes[0].set_ylabel("Gerçek Etiket (Ground Truth)", fontsize=11, fontweight="bold")
+
+    sns.heatmap(
+        cm_voxel_pct,
+        annot=labels_voxel,
+        fmt="",
+        cmap="Greens",
+        cbar=False,
+        xticklabels=class_names,
+        yticklabels=class_names,
+        annot_kws={"size": 11, "weight": "bold"},
+        linewidths=1.5,
+        linecolor="white",
+        ax=axes[1],
+    )
+    axes[1].set_title(
+        f"Voksel Bazlı Karmaşıklık Matrisi\n(Global Dice={v_dice:.3f} | Eşik={threshold})",
+        fontsize=13,
+        fontweight="bold",
+        pad=12,
+    )
+    axes[1].set_xlabel("Model Tahmini", fontsize=11, fontweight="bold")
+    axes[1].set_ylabel("Gerçek Etiket (Ground Truth)", fontsize=11, fontweight="bold")
+
+    plt.tight_layout()
+    save_path = os.path.join(output_dir, "confusion_matrix_subset4.png")
+    plt.savefig(save_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Karmaşıklık matrisi kaydedildi: {save_path}")
+
+
 def load_model(ckpt_path: str, device: torch.device) -> SwinUNETR:
     """Eğitilmiş 3B SwinUNETR ağırlıklarını yükler."""
     model = SwinUNETR(
@@ -196,6 +351,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ckpt_path", type=str, default="checkpoints/best_swinunetr.pth")
     parser.add_argument("--history_path", type=str, default="checkpoints/history.json")
     parser.add_argument("--output_dir", type=str, default="results")
+    parser.add_argument("--threshold", type=float, default=0.70)
+    parser.add_argument("--min_voxels", type=int, default=15)
     return parser.parse_args()
 
 
@@ -209,3 +366,11 @@ if __name__ == "__main__":
     model = load_model(args.ckpt_path, device)
     vis_samples = evaluate_thresholds(model, args.val_dir, device)
     plot_predictions_vivid(vis_samples, args.output_dir, threshold=0.5)
+    compute_confusion_matrices(
+        model,
+        args.val_dir,
+        args.output_dir,
+        device,
+        threshold=args.threshold,
+        min_voxels=args.min_voxels,
+    )
